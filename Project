@@ -1,0 +1,428 @@
+import os
+import sqlite3
+import pandas as pd
+import numpy as np
+from scipy import stats
+import statsmodels.formula.api as smf
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(BASE_DIR, "rideshare.db")
+QUERIES_DIR = os.path.join(BASE_DIR, "queries")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def run_query(conn, filename):
+    with open(os.path.join(QUERIES_DIR, filename), "r", encoding="utf-8") as f:
+        return pd.read_sql_query(f.read(), conn)
+
+
+def main():
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    baseline = run_query(conn, "01_baseline_check.sql")
+    stream_a = run_query(conn, "02_all_requests.sql")
+    stream_b = run_query(conn, "03_completed_paid_trips.sql")
+    conn.close()
+
+    print(f"Class Baseline -> Completed Trips: {baseline['completed_trips'].iloc[0]}, Mean Fare: ${baseline['mean_fare'].iloc[0]:.2f}")
+    print(f"Stream A (All Requests): n = {len(stream_a)} (0 rows dropped)")
+    print(f"Stream B (Completed & Paid): n = {len(stream_b)} ({len(stream_a) - len(stream_b)} rows dropped)")
+
+    stream_b["requested_at"] = pd.to_datetime(stream_b["requested_at"])
+    stream_b["hour"] = stream_b["requested_at"].dt.hour
+    stream_b["is_weekend"] = stream_b["requested_at"].dt.dayofweek.isin([5, 6]).astype(int)
+
+    # 1. Welch's Two-Sample t-Tests (Branches 1A & 2)
+    ttest_rows = []
+    for col, label in [
+        ("total_fare", "Total Fare ($)"),
+        ("distance_km", "Distance (km)"),
+        ("duration_mins", "Duration (mins)"),
+        ("rev_per_km", "Revenue / km ($/km)"),
+        ("rev_per_min", "Revenue / min ($/min)"),
+    ]:
+        air = stream_b.loc[stream_b["is_airport"] == "Airport", col].dropna()
+        non_air = stream_b.loc[stream_b["is_airport"] == "Non-Airport", col].dropna()
+        t_stat, p_val = stats.ttest_ind(air, non_air, equal_var=False)
+        ttest_rows.append({
+            "metric_col": col,
+            "metric": label,
+            "airport_n": len(air),
+            "airport_mean": round(air.mean(), 4),
+            "airport_sd": round(air.std(), 4),
+            "airport_median": round(air.median(), 4),
+            "non_airport_n": len(non_air),
+            "non_airport_mean": round(non_air.mean(), 4),
+            "non_airport_sd": round(non_air.std(), 4),
+            "non_airport_median": round(non_air.median(), 4),
+            "diff_air_minus_non": round(air.mean() - non_air.mean(), 4),
+            "t_stat": round(t_stat, 4),
+            "p_value": p_val,
+        })
+    pd.DataFrame(ttest_rows).to_csv(os.path.join(DATA_DIR, "ttest_summary.csv"), index=False)
+
+    # 2. Chi-Square Test on Cancellations (Branch 3)
+    ct = pd.crosstab(stream_a["is_airport"], stream_a["status"])
+    chi2, p_chi, dof, _ = stats.chi2_contingency(ct, correction=False)
+    cancel_df = ct.reset_index()
+    cancel_df["total_requests"] = cancel_df[["cancelled", "completed", "in_progress"]].sum(axis=1)
+    cancel_df["cancel_rate_pct"] = (cancel_df["cancelled"] / cancel_df["total_requests"] * 100).round(2)
+
+    resp = pd.crosstab(
+        stream_a.loc[stream_a["status"] == "cancelled", "is_airport"],
+        stream_a.loc[stream_a["status"] == "cancelled", "cancelled_by"],
+        normalize="index",
+    ).reset_index()
+    resp["driver_cancel_pct"] = (resp["driver"] * 100).round(2)
+    resp["rider_cancel_pct"] = (resp["rider"] * 100).round(2)
+    cancel_df = cancel_df.merge(resp[["is_airport", "driver_cancel_pct", "rider_cancel_pct"]], on="is_airport")
+    cancel_df["chi2_stat"] = round(chi2, 4)
+    cancel_df["chi2_dof"] = dof
+    cancel_df["chi2_p_value"] = round(p_chi, 6)
+    cancel_df.to_csv(os.path.join(DATA_DIR, "cancellation_summary.csv"), index=False)
+
+    # 3. Multiple Linear Regression (Branch 1B, 80/20 split, no leakage)
+    train = stream_b.sample(frac=0.8, random_state=42)
+    test = stream_b.drop(train.index)
+    formula = (
+        "total_fare ~ C(is_airport) + distance_km + surge_multiplier + "
+        "C(city) + C(payment_method) + hour + is_weekend + "
+        "rider_rating + rider_total_trips + driver_rating"
+    )
+    model = smf.ols(formula=formula, data=train).fit()
+    preds = model.predict(test)
+
+    pd.DataFrame({
+        "term": model.params.index,
+        "coef": model.params.values.round(4),
+        "std_err": model.bse.values.round(4),
+        "t_stat": model.tvalues.values.round(4),
+        "p_value": model.pvalues.values,
+    }).to_csv(os.path.join(DATA_DIR, "regression_coefficients.csv"), index=False)
+
+    pd.DataFrame([{
+        "train_n": len(train),
+        "test_n": len(test),
+        "train_r2": round(model.rsquared, 4),
+        "test_r2": round(r2_score(test["total_fare"], preds), 4),
+        "test_rmse": round(np.sqrt(mean_squared_error(test["total_fare"], preds)), 2),
+        "test_mae": round(mean_absolute_error(test["total_fare"], preds), 2),
+        "f_stat": round(model.fvalue, 2),
+    }]).to_csv(os.path.join(DATA_DIR, "regression_metrics.csv"), index=False)
+    print("Analysis complete. Outputs saved to data/.")
+
+
+if __name__ == "__main__":
+    main()
+is_airport,cancelled,completed,in_progress,total_requests,cancel_rate_pct,driver_cancel_pct,rider_cancel_pct,chi2_stat,chi2_dof,chi2_p_value
+Airport,955,5808,66,6829,13.98,29.11,70.89,6.4993,2,0.038788
+Non-Airport,2011,11019,141,13171,15.27,30.78,69.22,6.4993,2,0.038788
+
+term,coef,std_err,t_stat,p_value
+Intercept,-31.2381,1.051,-29.726,0.0
+C(is_airport)[T.Non-Airport],-1.0725,0.217,-4.944,0.0
+C(city)[T.Houston],-0.1886,0.238,-0.791,0.429
+C(city)[T.Los Angeles],1.2124,0.261,4.639,0.0
+C(city)[T.New York],0.3114,0.221,1.406,0.16
+C(payment_method)[T.cash],-0.3132,0.194,-1.613,0.107
+C(payment_method)[T.wallet],-0.2405,0.194,-1.24,0.215
+distance_km,1.7128,0.01,177.888,0.0
+surge_multiplier,28.5453,0.153,187.174,0.0
+hour,0.0005,0.012,0.046,0.963
+is_weekend,-0.1327,0.179,-0.741,0.459
+rider_rating,0.052,0.133,0.392,0.695
+rider_total_trips,0.0017,0.003,0.603,0.546
+driver_rating,0.1761,0.184,0.955,0.339
+
+train_n,test_n,train_r2,test_r2,test_rmse,test_mae,f_stat
+13087,3272,0.883,0.8805,8.91,5.71,7600.0
+
+metric_col,metric,airport_n,airport_mean,airport_sd,airport_median,non_airport_n,non_airport_mean,non_airport_sd,non_airport_median,diff_air_minus_non,t_stat,p_value
+total_fare,Total Fare ($),5637,51.02,25.12,42.06,10722,27.9,23.42,21.16,23.12,57.25,0.0
+distance_km,Distance (km),5637,26.49,8.07,24.49,10722,13.52,10.27,10.47,12.96,88.66,0.0
+duration_mins,Duration (mins),5637,45.13,11.69,45.0,10722,24.07,19.96,18.0,21.06,85.01,0.0
+rev_per_km,Revenue / km ($/km),5637,1.97,0.86,1.62,10722,2.43,1.51,1.83,-0.46,-24.57,6.1989e-131
+rev_per_min,Revenue / min ($/min),5637,1.2,0.67,0.99,10722,1.37,0.78,1.12,-0.17,-14.85,1.8166e-49
+-- 01_baseline_check.sql
+-- Reproduces the class baseline: 16,827 completed trips, mean fare $35.93
+SELECT
+    COUNT(*) AS completed_trips,
+    ROUND(AVG(total_fare), 2) AS mean_fare
+FROM trips
+WHERE status = 'completed';
+
+-- 02_all_requests.sql
+-- Stream A: All 20,000 Ride Requests (Used for Branch 3: Cancellations)
+SELECT
+    t.trip_id,
+    t.status,
+    lp.zone_type AS pickup_zone,
+    ld.zone_type AS dropoff_zone,
+    lp.city AS city,
+    CASE
+        WHEN lp.zone_type = 'airport' OR ld.zone_type = 'airport' THEN 'Airport'
+        ELSE 'Non-Airport'
+    END AS is_airport,
+    c.cancelled_by,
+    c.reason AS cancel_reason
+FROM trips t
+JOIN locations lp ON t.pickup_location_id = lp.location_id
+JOIN locations ld ON t.dropoff_location_id = ld.location_id
+LEFT JOIN cancellations c ON t.trip_id = c.trip_id;
+
+-- 03_completed_paid_trips.sql
+-- Stream B: Completed & Successfully Paid Trips (n = 16,359)
+-- Used for Branch 1A (Gross Fare), Branch 1B (OLS Regression), and Branch 2 (Unit Economics)
+SELECT
+    t.trip_id,
+    t.requested_at,
+    t.distance_km,
+    t.duration_mins,
+    t.surge_multiplier,
+    t.total_fare,
+    t.payment_method,
+    lp.zone_type AS pickup_zone,
+    ld.zone_type AS dropoff_zone,
+    lp.city AS city,
+    CASE
+        WHEN lp.zone_type = 'airport' OR ld.zone_type = 'airport' THEN 'Airport'
+        ELSE 'Non-Airport'
+    END AS is_airport,
+    (t.total_fare / t.distance_km) AS rev_per_km,
+    (t.total_fare / t.duration_mins) AS rev_per_min,
+    r.rating AS rider_rating,
+    r.total_trips AS rider_total_trips,
+    d.rating AS driver_rating
+FROM trips t
+JOIN locations lp ON t.pickup_location_id = lp.location_id
+JOIN locations ld ON t.dropoff_location_id = ld.location_id
+JOIN payments p ON t.trip_id = p.trip_id
+LEFT JOIN riders r ON t.rider_id = r.rider_id
+LEFT JOIN drivers d ON t.driver_id = d.driver_id
+WHERE t.status = 'completed'
+  AND p.status = 'success';
+# Project
+BUS 310 RideShare analysis (Tanner Herrell & TJ).
+Question: Do trips involving airport pickup or drop-off zones generate higher fares per kilometer and per minute driven compared to non-airport trips, and should RideShare prioritize airport zones through driver supply incentives or introduce an airport trip upcharge?
+Segment: Trips where either pickup_location_id or dropoff_location_id has zone_type = 'airport' across all four cities (New York, Chicago, Los Angeles, Houston).
+
+# Rules
+- The database is read-only. Never try to change it.
+- Save every SQL query I rely on as a .sql file in queries/.
+- Run t-tests, chi-squared, and regression in Python (analysis/), not in SQL.
+- After every filter or join, report n and how many rows were dropped.
+- Before new work, reproduce the class baseline: 16,827 completed trips, mean fare $35.93, SD $26.44 (and our Stream B paid-trips baseline: n = 16,359, Airport n = 5,637).
+- Exclude post-trip variables (base_fare, started_at, completed_at, duration_mins, payments.amount, reviews.rating) from predictive models to avoid data leakage.
+- Never write passwords, tokens, or API keys into files.
+- Keep requirements.txt and README.md up to date.
+
+# Commands
+- Install: pip install -r requirements.txt
+- Run analysis: python analysis/01_run_analysis.py
+- Dashboard: streamlit run app.py
+
+# AI Use Disclosure
+
+* **AI Tool Used:** Google Gemini
+* **Summary of Prompts Provided:**
+  * Selected the Airport Trip Economics track and structured the central business question (metric, comparison, decision) and three branching hypotheses.
+  * Wrote SQL queries (`queries/`) and Python statistical scripts (`analysis/01_run_analysis.py`) to run Welch's two-sample t-tests, Chi-Square test of independence, and pre-trip Multiple Linear Regression on `rideshare.db`.
+  * Built the interactive Streamlit dashboard (`app.py`), `AGENTS.md`, `README.md`, and final report/presentation assets.
+* **Parts Built by AI & Human Verification:**
+  * Code in `queries/`, `analysis/01_run_analysis.py`, and `app.py` was drafted with Gemini.
+  * All statistical tests were executed directly against the course `rideshare.db` SQLite database, cross-checked against Checkpoint 2 KNIME outputs (n = 16,359 completed & paid trips; Airport n = 5,637), and reviewed by Tanner Herrell and TJ.
+
+import os
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+st.set_page_config(page_title="RideShare Airport Trip Economics", layout="wide")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+
+
+@st.cache_data
+def load_data():
+    ttests = pd.read_csv(os.path.join(DATA_DIR, "ttest_summary.csv"))
+    cancels = pd.read_csv(os.path.join(DATA_DIR, "cancellation_summary.csv"))
+    coefs = pd.read_csv(os.path.join(DATA_DIR, "regression_coefficients.csv"))
+    reg_metrics = pd.read_csv(os.path.join(DATA_DIR, "regression_metrics.csv"))
+    return ttests, cancels, coefs, reg_metrics
+
+
+ttests, cancels, coefs, reg_metrics = load_data()
+
+st.title("RideShare Airport Trip Economics")
+st.caption("BUS 310 Final Project | Tanner Herrell & TJ | N = 20,000 Ride Requests (16,359 Completed & Paid)")
+
+st.info(
+    "**Strategic Verdict:** Introduce a transparent **$6.50 flat airport surcharge** passed 100% to drivers "
+    "(piloted in Los Angeles). Airport trips pay **+$23.12 more gross**, but dilute driver pay by **-$0.46/km** "
+    "and **-$0.17/min** due to longer routes. Lower airport cancellations (**13.98% vs. 15.27%**) confirm sticky demand."
+)
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Gross Fare Premium", "+$23.12", "$51.02 vs. $27.90 (p < 0.0001)")
+c2.metric("Driver Pay / km Gap", "-$0.46 / km", "-18.9% (t = -24.57)")
+c3.metric("Pre-Trip Model Test R²", f"{reg_metrics['test_r2'].iloc[0]:.4f}", f"MAE: ${reg_metrics['test_mae'].iloc[0]:.2f}")
+c4.metric("Airport Cancellation Rate", "13.98%", "-1.29 pts vs. Non-Airport")
+
+st.sidebar.header("Airport Surcharge Simulator")
+surcharge = st.sidebar.slider("Flat Airport Surcharge ($ passed 100% to driver)", 0.0, 12.0, 6.5, 0.5)
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Branch 1A & 2: Fare vs. Efficiency",
+    "Branch 1B: Fare Prediction",
+    "Branch 3: Cancellations",
+    "Strategy & Worldview",
+])
+
+with tab1:
+    st.subheader("Gross Fare Illusion vs. Driver Unit Economics")
+    fare_row = ttests[ttests["metric_col"] == "total_fare"].iloc[0]
+    dist_row = ttests[ttests["metric_col"] == "distance_km"].iloc[0]
+    dur_row = ttests[ttests["metric_col"] == "duration_mins"].iloc[0]
+    km_row = ttests[ttests["metric_col"] == "rev_per_km"].iloc[0]
+    min_row = ttests[ttests["metric_col"] == "rev_per_min"].iloc[0]
+
+    sim_km = (fare_row["airport_mean"] + surcharge) / dist_row["airport_mean"]
+    sim_min = (fare_row["airport_mean"] + surcharge) / dur_row["airport_mean"]
+
+    sim_df = pd.DataFrame({
+        "Scenario": ["Airport (Current)", f"Airport (+${surcharge:.2f} Fee)", "Non-Airport (Baseline)"],
+        "Rev per km ($/km)": [km_row["airport_mean"], sim_km, km_row["non_airport_mean"]],
+        "Rev per min ($/min)": [min_row["airport_mean"], sim_min, min_row["non_airport_mean"]],
+    })
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        fig_km = px.bar(
+            sim_df, x="Scenario", y="Rev per km ($/km)", text_auto=".2f",
+            title="Revenue per Kilometer ($/km)", color="Scenario",
+            color_discrete_sequence=["#C0472B", "#1E6F6E", "#173254"],
+        )
+        fig_km.update_layout(showlegend=False)
+        st.plotly_chart(fig_km, use_container_width=True)
+
+    with col_b:
+        fig_min = px.bar(
+            sim_df, x="Scenario", y="Rev per min ($/min)", text_auto=".2f",
+            title="Revenue per Minute ($/min)", color="Scenario",
+            color_discrete_sequence=["#C0472B", "#1E6F6E", "#173254"],
+        )
+        fig_min.update_layout(showlegend=False)
+        st.plotly_chart(fig_min, use_container_width=True)
+
+    st.markdown("#### Welch's Two-Sample t-Test Results (n = 16,359 Completed & Paid Trips)")
+    st.dataframe(ttests[["metric", "airport_mean", "non_airport_mean", "diff_air_minus_non", "t_stat", "p_value"]], use_container_width=True)
+
+with tab2:
+    st.subheader("Multiple Linear Regression (Pre-Trip Predictors Only)")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Train R²", f"{reg_metrics['train_r2'].iloc[0]:.4f}")
+    m2.metric("Holdout Test R²", f"{reg_metrics['test_r2'].iloc[0]:.4f}")
+    m3.metric("Test RMSE", f"${reg_metrics['test_rmse'].iloc[0]:.2f}")
+    m4.metric("Test MAE", f"${reg_metrics['test_mae'].iloc[0]:.2f}")
+
+    plot_coefs = coefs[coefs["term"] != "Intercept"].copy()
+    plot_coefs["Significant"] = plot_coefs["p_value"].apply(lambda p: "p < 0.05" if p < 0.05 else "Not Significant")
+    fig_reg = px.bar(
+        plot_coefs.sort_values("coef"), x="coef", y="term", orientation="h",
+        color="Significant", text_auto=".2f",
+        title="OLS Regression Coefficients (Impact on Total Fare in $)",
+        color_discrete_map={"p < 0.05": "#173254", "Not Significant": "#8C98A9"},
+    )
+    st.plotly_chart(fig_reg, use_container_width=True)
+    st.dataframe(coefs, use_container_width=True)
+
+with tab3:
+    st.subheader("Operational Reliability & Cancellation Risk (N = 20,000)")
+    col_c1, col_c2 = st.columns(2)
+    with col_c1:
+        fig_can = px.bar(
+            cancels, x="is_airport", y="cancel_rate_pct", text_auto=".2f",
+            title="Cancellation Rate (%) by Zone Type (χ² = 6.50, p = 0.0388)",
+            color="is_airport", color_discrete_sequence=["#1E6F6E", "#64748B"],
+        )
+        fig_can.update_layout(showlegend=False, yaxis_title="Cancellation Rate (%)")
+        st.plotly_chart(fig_can, use_container_width=True)
+    with col_c2:
+        resp_melt = cancels.melt(
+            id_vars="is_airport",
+            value_vars=["rider_cancel_pct", "driver_cancel_pct"],
+            var_name="Party", value_name="Share (%)",
+        )
+        fig_resp = px.bar(
+            resp_melt, x="is_airport", y="Share (%)", color="Party", text_auto=".1f",
+            title="Cancellation Responsibility Split",
+            color_discrete_sequence=["#173254", "#D97706"],
+        )
+        st.plotly_chart(fig_resp, use_container_width=True)
+    st.dataframe(cancels, use_container_width=True)
+
+with tab4:
+    st.subheader("Phased Action Plan & Biblical Worldview Synthesis")
+    st.markdown(
+        """
+        1. **Implement a $6.50 Flat Airport Surcharge (100% Driver Pass-Through):** Lifts airport driver pay from $1.97 to $2.22/km and $1.20 to $1.34/min.
+        2. **30-Day Controlled Pilot in Los Angeles:** LA already sustains a +$1.21 market premium. Guardrail: keep rider cancellations below 15.0%.
+        3. **Biblical Worldview:**
+           * *Fair Wages (1 Timothy 5:18; Luke 10:7):* Aligning pay with actual driver effort honors our workforce rather than exploiting them for top-line gross fares.
+           * *Honest Scales (Proverbs 11:1):* Itemizing a transparent upfront airport fee beats hiding charges in opaque surge spikes.
+        """
+    )
+
+# BUS 310 RideShare Final Project — Airport Trip Economics
+
+**Authors:** Tanner Herrell & TJ  
+**Business question:** Do trips involving airport pickup or drop-off zones generate higher fares per kilometer and per minute driven compared to non-airport trips, and should RideShare prioritize airport zones through driver supply incentives or introduce an airport trip upcharge?  
+**Segment:** Trips where either `pickup_location_id` or `dropoff_location_id` has `zone_type = 'airport'` across all four cities (New York, Chicago, Los Angeles, Houston).  
+**Live dashboard:** [Add your streamlit.app link here after deploying]
+
+## Key Findings & Strategic Verdict
+* **Gross Fare Illusion (Branch 1A):** Airport trips average **$51.02** vs. **$27.90** for non-airport trips (+$23.12, t = 57.25, p < 0.0001), but require nearly double the distance (**26.49 km** vs. **13.52 km**) and duration (**45.13 min** vs. **24.07 min**).
+* **Driver Unit Economics Penalty (Branch 2):** Airport trips pay **$0.46 less per kilometer** ($1.97 vs. $2.43, t = -24.57, p < 0.0001) and **$0.17 less per minute** ($1.20 vs. $1.37, t = -14.85, p < 0.0001).
+* **Pre-Trip Fare Prediction (Branch 1B):** Multiple Linear Regression achieves **Test R² = 0.8805** (MAE = $5.71, RMSE = $8.91) with zero data leakage, showing airport zones carry only a **+$1.07** intrinsic premium once distance and surge are controlled for.
+* **Operational Reliability (Branch 3):** Airport trips cancel *less* often (**13.98%** vs. **15.27%**, χ² = 6.50, df = 2, p = 0.0388), confirming sticky rider demand.
+* **Recommendation:** Introduce a transparent **$6.50 flat airport surcharge** passed 100% to drivers—piloted first in Los Angeles—to restore per-minute ($1.34/min) and per-kilometer ($2.22/km) parity.
+
+## How to re-run this project
+1. Create and activate a Python 3.12 virtual environment:
+   ```bash
+   python -m venv .venv
+   # Windows PowerShell: .venv\Scripts\Activate.ps1
+   # Mac / Linux:        source .venv/bin/activate
+   ```
+2. Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Place the course `rideshare.db` file in the project root (it is gitignored so it is never pushed to GitHub).
+4. Run the analysis script (reads `rideshare.db` read-only using the SQL in `queries/` and writes summary tables to `data/`):
+   ```bash
+   python analysis/01_run_analysis.py
+   ```
+5. Launch the dashboard:
+   ```bash
+   streamlit run app.py
+   ```
+
+## Project layout
+* `queries/` — SQL queries (`01_baseline_check.sql`, `02_all_requests.sql`, `03_completed_paid_trips.sql`)
+* `analysis/` — Python script for statistical tests and OLS regression (`01_run_analysis.py`)
+* `data/` — small CSV result files read by the dashboard
+* `app.py` — Streamlit dashboard
+* `AGENTS.md` — standing instructions for AI coding tools
+* `AI_DISCLOSURE.md` — AI tool used, prompt summary, and AI-built parts
+
+streamlit>=1.32.0
+pandas>=2.2.0
+numpy>=1.26.0
+scipy>=1.12.0
+statsmodels>=0.14.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+plotly>=5.20.0
