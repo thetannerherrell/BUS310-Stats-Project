@@ -1,35 +1,20 @@
-# BUS 310 RideShare Final Project
+# BUS 310 RideShare Final Project — Airport Trip Economics
 
-**Author:** James Labadorf
+**Authors:** Tanner Herrell & TJ  
+**Business question:** Do trips involving airport pickup or drop-off zones generate higher fares per kilometer and per minute driven compared to non-airport trips, and should RideShare prioritize airport zones through driver supply incentives or introduce an airport trip upcharge?  
+**Segment:** Trips where either `pickup_location_id` or `dropoff_location_id` has `zone_type = 'airport'` across all four cities (New York, Chicago, Los Angeles, Houston).  
+**Live dashboard:** [Add your streamlit.app link here after deploying]
 
-**Business question:** [Replace with your one business question]  
-**Segment:** [Replace with your exact segment definition]  
-**Live dashboard:** [Add your `streamlit.app` link here]
+## Key Findings & Strategic Verdict
+* **Gross Fare Illusion:** Airport trips average **$51.02** vs. **$27.90** for non-airport trips (+$23.12, $t = 57.25, p < 0.0001$), but require nearly double the distance (**26.49 km** vs. **13.52 km**) and duration (**45.13 min** vs. **24.07 min**).
+* **Driver Unit Economics Penalty:** Airport trips pay **$0.46 less per kilometer** ($1.97 vs. $2.43, $t = -24.57, p < 0.0001$) and **$0.17 less per minute** ($1.20 vs. $1.37, $t = -14.85, p < 0.0001$).
+* **Pre-Trip Fare Prediction:** Multiple Linear Regression achieves **Test $R^2 = 0.8805$** (MAE = $5.71, RMSE = $8.91) with zero data leakage, proving airport zones carry only a **+$1.07** intrinsic premium once distance and surge are controlled for.
+* **Operational Reliability:** Airport trips cancel *less* often (**13.98%** vs. **15.27%**, $\chi^2 = 6.50, p = 0.0388$), indicating sticky rider demand.
+* **Recommendation:** Introduce a transparent **$6.50 flat airport surcharge** passed 100% to drivers—piloted first in Los Angeles—to restore per-minute ($1.34/min) and per-kilometer ($2.22/km) parity.
 
 ## How to re-run this project
-
 1. Create and activate a Python 3.12 virtual environment:
    ```bash
    python -m venv .venv
    # Windows PowerShell: .venv\Scripts\Activate.ps1
    # Mac / Linux:        source .venv/bin/activate
-   ```
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Run the saved SQL queries in `queries/` against the course RideShare database (read-only).
-4. Run the analysis scripts in `analysis/` in order to reproduce your tests, models, and `data/` outputs.
-5. Launch the dashboard:
-   ```bash
-   streamlit run app.py
-   ```
-
-## Project layout
-
-- `queries/` — every SQL query you relied on (one `.sql` file each)
-- `analysis/` — Python scripts for statistical tests and models
-- `data/` — small result files read by the dashboard
-- `app.py` — Streamlit dashboard
-- `AGENTS.md` — standing instructions for your AI coding tool
-- `AI_DISCLOSURE.md` — AI tool used, prompt summary, and AI-built parts
